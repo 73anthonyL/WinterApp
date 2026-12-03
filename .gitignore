@@ -1,0 +1,7 @@
+# Compiled binary (built by build.sh)
+/WinterApp
+
+# Packaged app (built by make_app.sh)
+dist/
+
+.DS_Store
