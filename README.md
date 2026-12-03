@@ -6,6 +6,7 @@ A quiet snowfall for your Mac desktop.
 
 Flakes drift down in three soft layers, pushed around by a gusty wind. That's it: the snow never lands or
 piles up anywhere, it just keeps falling. Clicks pass straight through it, so you can keep working.
+It snows on every display you have connected.
 
 WinterApp is based on [WinterIsComing](https://github.com/yike-shi/WINTER_IS_COMING) by
 [Shi Yike](https://github.com/yike-shi). See [Credits](#credits).
