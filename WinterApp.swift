@@ -1,4 +1,4 @@
-// WinterApp — snowfall on your Mac desktop.
+// WinterApp — snowfall on your Mac desktop, on every display you have connected.
 // Flakes drift down in three soft layers and that is all they do: nothing piles up anywhere. By default the
 // snow falls in front of everything; "Snow Behind Windows" in the menu sends the bigger flakes behind them.
 // Based on WinterIsComing by Shi Yike (MIT): https://github.com/yike-shi/WINTER_IS_COMING
@@ -204,30 +204,74 @@ let layers: [Layer] = [
     func remove() { node.removeFromParent() }
 }
 
-// MARK: - Scene
+// MARK: - Menu choices (remembered between launches, shared by every display)
+
+enum Prefs {
+    static var lightsOn = UserDefaults.standard.bool(forKey: "fairyLights") {            // off by default
+        didSet { UserDefaults.standard.set(lightsOn, forKey: "fairyLights") }
+    }
+    static var behindWindows = UserDefaults.standard.bool(forKey: "behindWindows") {     // off by default: snow falls in front of everything
+        didSet { UserDefaults.standard.set(behindWindows, forKey: "behindWindows") }
+    }
+    /// Window positions are only needed to hide snow behind windows or to hang lights on them
+    static var needsWindows: Bool { lightsOn || behindWindows }
+}
+
+// MARK: - Windows on screen
+
+/// Frames of every normal window, front to back, in screen coordinates (origin at the bottom-left corner of
+/// the main display, y going up). Read at most once per poll and shared by the scenes of all displays.
+enum WindowList {
+    static var windows: [(id: Int, rect: CGRect)] = []
+    static var stamp: TimeInterval = 0
+    static let myPID = getpid()
+
+    static func current() -> [(id: Int, rect: CGRect)] {
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - stamp < Cfg.pollInterval * 0.5 { return windows }
+        stamp = now
+        windows.removeAll(keepingCapacity: true)
+        // macOS reports window bounds with the origin at the top-left of the main display, so flip y
+        let H = NSScreen.screens.first?.frame.height ?? 0
+        guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return windows }
+        for w in info {
+            guard let layerN = w[kCGWindowLayer as String] as? NSNumber, layerN.intValue == 0,
+                  let pidN = w[kCGWindowOwnerPID as String] as? NSNumber, pidN.int32Value != myPID,
+                  let numN = w[kCGWindowNumber as String] as? NSNumber,
+                  let bd = w[kCGWindowBounds as String] as? NSDictionary,
+                  let b = CGRect(dictionaryRepresentation: bd as CFDictionary) else { continue }
+            let alpha = (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
+            if alpha < 0.05 || b.width < 80 || b.height < 40 { continue }
+            windows.append((id: numN.intValue, rect: CGRect(x: b.minX, y: H - b.maxY, width: b.width, height: b.height)))
+        }
+        return windows
+    }
+}
+
+// MARK: - Scene (one per display)
 
 final class SnowScene: SKScene {
     var flakes: [Flake] = []
-    var order: [(id: Int, rect: CGRect)] = []    // windows from front to back
+    var order: [(id: Int, rect: CGRect)] = []    // this display's windows from front to back, in scene coordinates
     var tex: SKTexture?
     var lastT: TimeInterval = 0
     var pollAcc: CGFloat = 0
     var t: CGFloat = 0
-    let myPID = getpid()
     let world = SKNode()
     var lights: [Int: LightString] = [:]
-    var lightsOn = UserDefaults.standard.bool(forKey: "fairyLights")        // off by default, remembered between launches
-    var behindWindows = UserDefaults.standard.bool(forKey: "behindWindows") // off by default: snow falls in front of everything
+    var screenOrigin = CGPoint.zero              // bottom-left corner of this display, in screen coordinates
+    var share: CGFloat = 1                       // this display's area compared with the main display's
 
-    /// Window positions are only needed to hide snow behind windows or to hang lights on them
-    var needsWindows: Bool { lightsOn || behindWindows }
+    /// Flakes this display should have: the main display gets the chosen amount, and the others get
+    /// more or fewer by their size, so the snow is equally thick everywhere
+    var wanted: Int { max(1, Int((CGFloat(Cfg.targetFlakes) * share).rounded())) }
 
     override func didMove(to view: SKView) {
         backgroundColor = .clear
         tex = makeFlakeTexture()
         addChild(world)
         pollWindows()
-        for _ in 0..<Cfg.targetFlakes { addFlake() }
+        for _ in 0..<wanted { addFlake() }
     }
 
     // MARK: Flakes
@@ -277,11 +321,14 @@ final class SnowScene: SKScene {
     }
 
     func stepFlakes(_ dt: CGFloat) {
-        // A few sines at different frequencies add up to gusty wind
-        let wind = 14 * sin(t * 0.11) + 9 * sin(t * 0.37 + 1.3) + 6 * sin(t * 0.9 + 0.4)
+        // A few sines at different frequencies add up to gusty wind. It follows the system clock
+        // (not this scene's own time), so the gusts blow the same way on every display.
+        let c = CGFloat(lastT)
+        let wind = 14 * sin(c * 0.11) + 9 * sin(c * 0.37 + 1.3) + 6 * sin(c * 0.9 + 0.4)
         let W = size.width
-        let hide = behindWindows && !order.isEmpty
+        let hide = Prefs.behindWindows && !order.isEmpty
         let fade = dt / Cfg.fadeTime
+        let wanted = self.wanted
         var i = flakes.count - 1
         while i >= 0 {
             let f = flakes[i]
@@ -299,7 +346,7 @@ final class SnowScene: SKScene {
             }
 
             // Flakes beyond the wanted amount fade out and leave; new ones fade in
-            if i >= Cfg.targetFlakes {
+            if i >= wanted {
                 f.presence -= fade
                 if f.presence <= 0 {
                     f.node.removeFromParent()
@@ -323,7 +370,7 @@ final class SnowScene: SKScene {
         }
 
         // Top up flakes a few at a time
-        let deficit = min(Cfg.spawnPerFrame, Cfg.targetFlakes - flakes.count)
+        let deficit = min(Cfg.spawnPerFrame, wanted - flakes.count)
         if deficit > 0 { for _ in 0..<deficit { addFlake() } }
     }
 
@@ -340,7 +387,7 @@ final class SnowScene: SKScene {
             pollWindows()
         }
         stepFlakes(dt)
-        if lightsOn {
+        if Prefs.lightsOn {
             if lights.values.contains(where: { $0.animating(t) }) { updateLights() }   // smooth swing, every frame
             for s in lights.values {
                 for (i, b) in s.bulbs.enumerated() { b.twinkle(t, reveal: s.reveal(i, t)) }
@@ -350,45 +397,25 @@ final class SnowScene: SKScene {
 
     // MARK: Windows
 
-    // Read all window frames (macOS origin is top-left, SpriteKit is bottom-left, so flip y)
+    /// Pick out the windows on this display and move them into the scene's coordinates
     func pollWindows() {
         var newOrder: [(id: Int, rect: CGRect)] = []
-        if needsWindows,
-           let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
-            let H = size.height
-            for w in info {
-                guard let layerN = w[kCGWindowLayer as String] as? NSNumber, layerN.intValue == 0,
-                      let pidN = w[kCGWindowOwnerPID as String] as? NSNumber, pidN.int32Value != myPID,
-                      let numN = w[kCGWindowNumber as String] as? NSNumber,
-                      let bd = w[kCGWindowBounds as String] as? NSDictionary,
-                      let b = CGRect(dictionaryRepresentation: bd as CFDictionary) else { continue }
-                let alpha = (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
-                if alpha < 0.05 || b.width < 80 || b.height < 40 { continue }
-                newOrder.append((id: numN.intValue,
-                                 rect: CGRect(x: b.minX, y: H - b.maxY, width: b.width, height: b.height)))
+        if Prefs.needsWindows {
+            let bounds = CGRect(origin: .zero, size: size)
+            for w in WindowList.current() {
+                let r = w.rect.offsetBy(dx: -screenOrigin.x, dy: -screenOrigin.y)
+                if r.intersects(bounds) { newOrder.append((id: w.id, rect: r)) }
             }
         }
         order = newOrder
         updateLights()
     }
 
-    func setBehindWindows(_ on: Bool) {
-        behindWindows = on
-        UserDefaults.standard.set(on, forKey: "behindWindows")
-        pollWindows()
-    }
-
     // MARK: Fairy lights
-
-    func setLights(_ on: Bool) {
-        lightsOn = on
-        UserDefaults.standard.set(on, forKey: "fairyLights")
-        pollWindows()
-    }
 
     /// Hang a string of lights on every window, following it when it moves
     func updateLights() {
-        guard lightsOn, let tex = tex else {
+        guard Prefs.lightsOn, let tex = tex else {
             for s in lights.values { s.remove() }
             lights.removeAll()
             return
@@ -419,16 +446,75 @@ final class SnowScene: SKScene {
     }
 }
 
-// MARK: - Transparent full-screen window + menu bar icon
+// MARK: - A see-through window over each display + the menu bar icon
 
 final class OverlayWindow: NSPanel {
     // Stop macOS from pushing the window below the menu bar
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
 }
 
+/// The snow on one display: a transparent window that covers it, with a scene of its own
+final class Overlay {
+    let displayID: CGDirectDisplayID
+    let window: OverlayWindow
+    let view: SKView
+    let scene: SnowScene
+
+    init(displayID: CGDirectDisplayID, frame: NSRect, share: CGFloat) {
+        let window = OverlayWindow(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
+                                   backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.hidesOnDeactivate = false
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.hasShadow = false
+        window.ignoresMouseEvents = true          // clicks pass straight through
+        window.level = .floating                  // above normal windows, below the Dock and menu bar
+        window.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+
+        let view = SKView(frame: NSRect(origin: .zero, size: frame.size))
+        view.allowsTransparency = true
+        view.preferredFramesPerSecond = 60
+        view.ignoresSiblingOrder = true
+        let scene = SnowScene(size: frame.size)
+        scene.scaleMode = .resizeFill
+        scene.screenOrigin = frame.origin
+        scene.share = share
+        view.presentScene(scene)
+        window.contentView = view
+        window.setFrame(frame, display: true)
+
+        self.displayID = displayID
+        self.window = window
+        self.view = view
+        self.scene = scene
+    }
+
+    /// Keep covering the display after it was moved or changed its resolution
+    func fit(_ frame: NSRect, share: CGFloat) {
+        scene.screenOrigin = frame.origin
+        scene.share = share
+        if window.frame != frame { window.setFrame(frame, display: true) }
+    }
+
+    var stalled: Bool { view.isPaused || scene.isPaused }
+
+    func pause() {
+        scene.isPaused = true
+        view.isPaused = true
+        window.orderOut(nil)
+    }
+
+    func resume() {
+        scene.lastT = 0                       // don't count the time asleep as one huge frame
+        scene.isPaused = false                // SpriteKit pauses the scene too when the view is paused
+        view.isPaused = false
+        window.orderFrontRegardless()
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    var window: OverlayWindow!
-    var scene: SnowScene!
+    var overlays: [Overlay] = []    // one per display
     var statusItem: NSStatusItem!
     var pauseItem: NSMenuItem!
     var behindItem: NSMenuItem!
@@ -438,34 +524,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var sessionActive = true        // false while the screen is locked or another user is logged in
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        guard let screen = NSScreen.screens.first else { return }
         // Remember the snow amount between launches
         let saved = UserDefaults.standard.integer(forKey: "snowAmount")
         if Cfg.amounts.contains(where: { $0.1 == saved }) { Cfg.targetFlakes = saved }
 
-        window = OverlayWindow(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel],
-                               backing: .buffered, defer: false)
-        window.hidesOnDeactivate = false
-        window.isOpaque = false
-        window.backgroundColor = .clear
-        window.hasShadow = false
-        window.ignoresMouseEvents = true          // clicks pass straight through
-        window.level = .floating                  // above normal windows, below the Dock and menu bar
-        window.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
-
-        let view = SKView(frame: NSRect(origin: .zero, size: screen.frame.size))
-        view.allowsTransparency = true
-        view.preferredFramesPerSecond = 60
-        view.ignoresSiblingOrder = true
-        scene = SnowScene(size: screen.frame.size)
-        scene.scaleMode = .resizeFill
-        view.presentScene(scene)
-        window.contentView = view
-        window.setFrame(screen.frame, display: true)
-        window.orderFrontRegardless()
-
+        syncScreens()
         setupMenu()
-        NotificationCenter.default.addObserver(self, selector: #selector(screensChanged),
+        NotificationCenter.default.addObserver(self, selector: #selector(syncScreens),
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
 
         // Stop rendering while the display sleeps or the screen is locked; otherwise SpriteKit
@@ -482,13 +547,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Safety net: every 2 seconds, if the snow should be falling but rendering is still stopped
         // (a missed wake-up notification, a display that came back differently...), start it again.
-        Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.checkRendering() }
+        Timer.scheduledTimer(timeInterval: 2, target: self, selector: #selector(checkRendering), userInfo: nil, repeats: true)
     }
 
-    var skView: SKView? { window.contentView as? SKView }
+    /// Give every display its own snow: new displays get an overlay, displays that moved or changed
+    /// size keep theirs, and the overlay of a display that was unplugged goes away
+    @objc func syncScreens() {
+        let screens = NSScreen.screens
+        guard let main = screens.first else { return }
+        let mainArea = max(1, main.frame.width * main.frame.height)
+        var current: [Overlay] = []
+        for screen in screens {
+            guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { continue }
+            let id = number.uint32Value
+            let frame = screen.frame
+            let share = frame.width * frame.height / mainArea
+            if let o = overlays.first(where: { $0.displayID == id }) {
+                o.fit(frame, share: share)
+                current.append(o)
+            } else {
+                let o = Overlay(displayID: id, frame: frame, share: share)
+                if userPaused { o.pause() } else { o.window.orderFrontRegardless() }
+                current.append(o)
+            }
+        }
+        for o in overlays where !current.contains(where: { $0 === o }) {
+            o.view.isPaused = true
+            o.window.close()
+        }
+        overlays = current
+    }
 
     @objc func suspendRendering() {
-        skView?.isPaused = true
+        for o in overlays { o.view.isPaused = true }
     }
 
     @objc func sessionResigned() {
@@ -505,21 +596,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// because the displays are sometimes still being set up when the first notification arrives
     @objc func wakeUp() {
         resumeRendering()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.resumeRendering() }
+        perform(#selector(resumeRendering), with: nil, afterDelay: 1.5)
     }
 
-    func resumeRendering() {
+    @objc func resumeRendering() {
         // Stay paused if the user paused snow from the menu, or while the screen is locked
         guard !userPaused, sessionActive, CGDisplayIsAsleep(CGMainDisplayID()) == 0 else { return }
-        screensChanged()                      // the screen may have changed while asleep (e.g. a monitor unplugged)
-        scene.lastT = 0                       // don't count the time asleep as one huge frame
-        scene.isPaused = false                // SpriteKit pauses the scene too when the view is paused
-        skView?.isPaused = false
-        window.orderFrontRegardless()
+        syncScreens()                         // the displays may have changed while asleep (e.g. a monitor unplugged)
+        for o in overlays { o.resume() }
     }
 
-    func checkRendering() {
-        guard let v = skView, v.isPaused || scene.isPaused else { return }
+    @objc func checkRendering() {
+        guard overlays.contains(where: { $0.stalled }) else { return }
         resumeRendering()
     }
 
@@ -547,12 +635,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         behindItem = NSMenuItem(title: "Snow Behind Windows", action: #selector(toggleBehind), keyEquivalent: "b")
         behindItem.target = self
-        behindItem.state = scene.behindWindows ? .on : .off
+        behindItem.state = Prefs.behindWindows ? .on : .off
         menu.addItem(behindItem)
 
         lightsItem = NSMenuItem(title: "Fairy Lights ✨", action: #selector(toggleLights), keyEquivalent: "l")
         lightsItem.target = self
-        lightsItem.state = scene.lightsOn ? .on : .off
+        lightsItem.state = Prefs.lightsOn ? .on : .off
         menu.addItem(lightsItem)
 
         menu.addItem(.separator())
@@ -563,9 +651,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func togglePause() {
         userPaused.toggle()
         if userPaused {
-            scene.isPaused = true
-            skView?.isPaused = true
-            window.orderOut(nil)
+            for o in overlays { o.pause() }
             pauseItem.title = "Resume Snow"
         } else {
             pauseItem.title = "Pause Snow"
@@ -580,18 +666,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func toggleBehind() {
-        scene.setBehindWindows(!scene.behindWindows)
-        behindItem.state = scene.behindWindows ? .on : .off
+        Prefs.behindWindows.toggle()
+        behindItem.state = Prefs.behindWindows ? .on : .off
+        for o in overlays { o.scene.pollWindows() }
     }
 
     @objc func toggleLights() {
-        scene.setLights(!scene.lightsOn)
-        lightsItem.state = scene.lightsOn ? .on : .off
-    }
-
-    @objc func screensChanged() {
-        guard let screen = NSScreen.screens.first else { return }
-        if window.frame != screen.frame { window.setFrame(screen.frame, display: true) }
+        Prefs.lightsOn.toggle()
+        lightsItem.state = Prefs.lightsOn ? .on : .off
+        for o in overlays { o.scene.pollWindows() }
     }
 }
 
